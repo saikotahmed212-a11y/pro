@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">AutoPilot</string>
+    <string name="app_subtitle">BROWSER AUTOMATION</string>
+    <string name="app_version_label">v7.0.0</string>
+    <string name="owner_name">Rajuyan Ahmed Saikot</string>
+    <string name="default_owner_email">saikot@example.com</string>
+    <string name="default_telegram_url">https://t.me/saikot</string>
+    <string name="vpn_notification_channel">autopilot_vpn_channel</string>
+    <string name="automation_notification_channel">autopilot_automation_channel</string>
+    <string name="cd_brand_logo">AutoPilot Shield Logo</string>
+    <string name="cd_profile_avatar">Profile avatar</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_reload">Reload current page</string>
+    <string name="cd_forward">Navigate forward</string>
+    <string name="cd_fullscreen">Toggle fullscreen WebView</string>
+    <string name="cd_clear_cache">Clear cache</string>
+    <string name="cd_device_switcher">Switch device profile</string>
+    <string name="cd_settings">Open settings</string>
+    <string name="cd_close">Close dialog</string>
+    <string name="cd_add">Add item</string>
+    <string name="cd_delete">Delete item</string>
+    <string name="cd_move_up">Move step up</string>
+    <string name="cd_move_down">Move step down</string>
+    <string name="cd_info">More information</string>
+</resources>

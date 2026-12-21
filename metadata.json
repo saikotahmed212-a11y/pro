@@ -1,0 +1,6 @@
+{
+  "name": "AutoPilot",
+  "description": "Zero-leak browser automation, app-scoped VPN tunnel, dual Root & Shizuku privilege engine, and 2026 device isolation suite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

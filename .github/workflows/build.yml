@@ -1,0 +1,161 @@
+name: Build AutoPilot v7 Debug APK
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+    inputs:
+      use_sdk_36:
+        description: "Opt-in to SDK 36 only if AGP >= 8.9.0 and android-36 platform are ready"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: read
+
+env:
+  USE_SDK_36: ${{ inputs.use_sdk_36 || 'false' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Safe ZIP extraction (if archive present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          NEWEST_ZIP="$(ls -1t *.zip 2>/dev/null | head -n 1 || true)"
+          if [ -z "$NEWEST_ZIP" ]; then
+            echo "No root .zip archive found; building repository sources directly."
+            exit 0
+          fi
+          echo "Extracting newest archive: $NEWEST_ZIP"
+          if command -v unzip >/dev/null 2>&1; then
+            mkdir -p _unpack_tmp
+            unzip -oq "$NEWEST_ZIP" -d _unpack_tmp
+          else
+            python3 - "$NEWEST_ZIP" <<'PY'
+          import os, sys, zipfile
+          zip_path = sys.argv[1]
+          os.makedirs("_unpack_tmp", exist_ok=True)
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for member in zf.infolist():
+                  norm = os.path.normpath(member.filename)
+                  if norm.startswith("..") or os.path.isabs(norm):
+                      raise SystemExit(f"Unsafe zip path blocked: {member.filename}")
+                  zf.extract(member, "_unpack_tmp")
+          PY
+          fi
+          SRC_DIR="_unpack_tmp"
+          if [ ! -f "$SRC_DIR/settings.gradle.kts" ] && [ ! -f "$SRC_DIR/settings.gradle" ]; then
+            INNER="$(find _unpack_tmp -maxdepth 2 -name 'settings.gradle.kts' -print -quit || true)"
+            if [ -n "$INNER" ]; then
+              SRC_DIR="$(dirname "$INNER")"
+            fi
+          fi
+          find . -mindepth 1 -maxdepth 1 \
+            ! -name '.git' \
+            ! -name '.github' \
+            ! -name '*.zip' \
+            ! -name '_unpack_tmp' \
+            -exec rm -rf {} +
+          cp -a "$SRC_DIR"/. .
+          rm -rf _unpack_tmp
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK (API 35 CI-safe baseline)
+        uses: android-actions/setup-android@v3
+
+      - name: Pre-accept SDK licenses & verify platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          if [ "${USE_SDK_36}" = "true" ]; then
+            if sdkmanager --list | grep -q "platforms;android-36"; then
+              echo "Installing optional Android SDK 36 prerequisites..."
+              sdkmanager --install "platforms;android-36" "build-tools;36.0.0" || echo "::warning::SDK 36 install failed; staying on SDK 35 baseline."
+            else
+              echo "::warning::platforms;android-36 not available; staying safely on API 35 baseline."
+            fi
+          fi
+
+      - name: Security & Bug-Regression Hard-Fail Gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail=0
+          if grep -rnE --include='*.kt' '!!' app/src/main/java; then
+            echo "::error::Unsafe non-null assertion (!!) detected in Kotlin source!"
+            fail=1
+          fi
+          if grep -rniE --include='*.kt' --include='*.xml' 'rufus' app/src/main; then
+            echo "::error::Legacy identifier 'rufus' detected!"
+            fail=1
+          fi
+          if grep -rnF --include='*.kt' 'Authenticator.setDefault(' app/src/main/java; then
+            echo "::error::Global Authenticator.setDefault( detected!"
+            fail=1
+          fi
+          if grep -rnF --include='*.kt' 'addDisallowedApplication(' app/src/main/java; then
+            echo "::error::Unsafe addDisallowedApplication( detected; must use addAllowedApplication(!"
+            fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All hard-fail regression gates PASSED."
+
+      - name: Verify Gradle Wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "./gradlew" ]; then
+            echo "::error::gradlew missing from repository root!"
+            exit 1
+          fi
+          chmod +x ./gradlew
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon clean assembleDebug
+
+      - name: Verify APK & SHA-256 checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="$(find app/build/outputs/apk/debug -name '*.apk' -print -quit || true)"
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "::error::Debug APK not found!"
+            exit 1
+          fi
+          sha256sum "$APK_PATH" | tee AutoPilot-v7-debug-apk.sha256
+          ls -lh "$APK_PATH"
+
+      - name: Upload AutoPilot-v7-debug-apk Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoPilot-v7-debug-apk
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            AutoPilot-v7-debug-apk.sha256
+          retention-days: 30

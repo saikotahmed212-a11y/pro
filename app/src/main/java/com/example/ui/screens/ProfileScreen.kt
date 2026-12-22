@@ -77,6 +77,8 @@ import java.util.Locale
 @Composable
 fun ProfileScreen(
     prefs: ProfilePreferences,
+    privilegeStatus: com.example.shizuku.PrivilegeStatus,
+    shizukuState: com.example.shizuku.ShizukuLiveState,
     rootResult: PrivilegeCheckResult?,
     shizukuResult: PrivilegeCheckResult?,
     onUpdatePrefs: ((ProfilePreferences) -> ProfilePreferences) -> Unit,
@@ -184,16 +186,36 @@ fun ProfileScreen(
         // Dual-Mode Privilege Engine (Root UID 0 + Shizuku UID 2000)
         item {
             AutoPilotCard(borderColor = CyanAccent.copy(alpha = 0.5f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Terminal, contentDescription = null, tint = CyanAccent)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Dual Privilege Engine", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Terminal, contentDescription = null, tint = CyanAccent)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Dual Privilege Engine", style = MaterialTheme.typography.titleMedium)
+                    }
+                    StatusBadge(
+                        text = privilegeStatus.badgeLabel,
+                        color = when (privilegeStatus) {
+                            com.example.shizuku.PrivilegeStatus.ROOT_READY,
+                            com.example.shizuku.PrivilegeStatus.SHIZUKU_READY -> Emerald
+                            com.example.shizuku.PrivilegeStatus.WEBVIEW_ONLY,
+                            com.example.shizuku.PrivilegeStatus.SHIZUKU_NOT_RUNNING -> Amber
+                            else -> Crimson
+                        },
+                    )
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
                         StatusBadge(
-                            text = if (rootResult?.available == true) "Root UID 0 ✓" else "Root: Standby",
+                            text = when {
+                                rootResult?.available == true -> "Root UID 0 ✓"
+                                rootResult != null -> "Root: Denied"
+                                else -> "Root: Standby"
+                            },
                             color = if (rootResult?.available == true) Emerald else Amber,
                         )
                         Spacer(Modifier.height(4.dp))
@@ -204,9 +226,21 @@ fun ProfileScreen(
                         ) { Text("Verify Root") }
                     }
                     Column(modifier = Modifier.weight(1f)) {
+                        val shizukuBadgeText = when {
+                            shizukuResult?.available == true -> "Shizuku UID 2000 ✓"
+                            !shizukuState.installed -> "Shizuku: Not Installed"
+                            !shizukuState.binderAlive -> "Shizuku: Offline"
+                            !shizukuState.permissionGranted -> "Shizuku: Denied"
+                            else -> "Shizuku: Ready"
+                        }
+                        val shizukuBadgeColor = when {
+                            shizukuResult?.available == true || shizukuState.permissionGranted -> Emerald
+                            shizukuState.binderAlive && !shizukuState.permissionGranted -> Crimson
+                            else -> Amber
+                        }
                         StatusBadge(
-                            text = if (shizukuResult?.available == true) "Shizuku UID 2000 ✓" else "Shizuku: Standby",
-                            color = if (shizukuResult?.available == true) Emerald else CyanAccent,
+                            text = shizukuBadgeText,
+                            color = shizukuBadgeColor,
                         )
                         Spacer(Modifier.height(4.dp))
                         Button(
@@ -219,23 +253,26 @@ fun ProfileScreen(
                 Spacer(Modifier.height(8.dp))
                 Text(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        "Shizuku Guide (Android 11+): Developer Options → Wireless Debugging → Pairing → Start Shizuku."
+                        "Shizuku Guide (Android 11+): Developer Options -> Wireless Debugging -> Pairing -> Start Shizuku."
                     } else {
                         "Shizuku Guide (Android 7–10): Use Root (Magisk/Sui) OR PC ADB command (Wireless Debugging is Android 11+ only)."
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (rootResult != null || shizukuResult != null) {
+                if (rootResult != null || shizukuResult != null || shizukuState.lastError.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
                     val proof = buildString {
                         rootResult?.let { append("Root (${it.latencyMs}ms): ${it.proofOutput}\n") }
-                        shizukuResult?.let { append("Shizuku (${it.latencyMs}ms): ${it.proofOutput}") }
+                        shizukuResult?.let { append("Shizuku (${it.latencyMs}ms): ${it.proofOutput}\n") }
+                        if (shizukuState.lastError.isNotBlank()) {
+                            append("Shizuku Status: ${shizukuState.lastError}")
+                        }
                     }.trim()
                     Text(
                         proof,
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMono),
-                        color = Emerald,
+                        color = if (rootResult?.available == true || shizukuResult?.available == true) Emerald else Amber,
                     )
                     TextButton(onClick = {
                         val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager

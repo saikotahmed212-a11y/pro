@@ -446,12 +446,14 @@ private fun AddScheduleDialog(
         confirmButton = {
             Button(
                 onClick = {
+                    val parsedTabs = tabs.toIntOrNull()?.coerceIn(1, 100) ?: 4
+                    val parsedPool = (pool.toIntOrNull()?.coerceIn(1, 100) ?: 4).coerceAtMost(parsedTabs)
                     onSave(
                         name,
                         urls,
                         AutomationMode.AUTO_AGENT,
-                        tabs.toIntOrNull()?.coerceIn(1, 100) ?: 4,
-                        pool.toIntOrNull()?.coerceIn(1, 12) ?: 4,
+                        parsedTabs,
+                        parsedPool,
                         time,
                         repeat,
                     )

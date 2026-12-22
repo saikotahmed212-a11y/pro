@@ -26,11 +26,12 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,19 +39,23 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -58,6 +63,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.AutomationConfig
 import com.example.data.AutomationMode
 import com.example.data.AutomationPreset
+import com.example.data.AutomationStepItem
 import com.example.data.CtaBucketType
 import com.example.stealth.DevicePoolFilter
 import com.example.ui.components.AutoPilotCard
@@ -78,12 +84,14 @@ fun AutomationsScreen(
     presets: List<AutomationPreset>,
     uniqueDeviceCounter: Long,
     onUpdateConfig: ((AutomationConfig) -> AutomationConfig) -> Unit,
+    onSyncRefreshFloor: () -> Unit,
     onApplyPreset: (AutomationPreset) -> Unit,
     onAddStep: (String, String, String, Boolean) -> Unit,
+    onUpdateStep: (AutomationStepItem) -> Unit,
     onMoveStep: (Int, Int) -> Unit,
     onDeleteStep: (String) -> Unit,
     onToggleBucket: (CtaBucketType, Boolean) -> Unit,
-    onAddBucketKeyword: (CtaBucketType, String) -> Unit,
+    onAddBucketKeyword: (CtaBucketType, String) -> Boolean,
     onRemoveBucketKeyword: (CtaBucketType, String) -> Unit,
     onStartAutomation: () -> Unit,
 ) {
@@ -91,7 +99,14 @@ fun AutomationsScreen(
     var expandCtaBuckets by remember { mutableStateOf(true) }
     var expandAdvanced by remember { mutableStateOf(false) }
     var showAddStepDialog by remember { mutableStateOf(false) }
+    var editingStep by remember { mutableStateOf<AutomationStepItem?>(null) }
     var kwInputs by remember { mutableStateOf(mapOf<CtaBucketType, String>()) }
+
+    val estCycleSec = remember(config) { config.estimateCycleSeconds() }
+    val scrollPlusDwellSec = remember(config) { config.scrollPlusDwellSeconds() }
+    val effScrollSec = remember(config) { config.effectiveScrollSeconds() }
+    val effDwellSec = remember(config) { config.effectiveDwellSeconds() }
+    val hasTimingConflict = config.refreshSeconds < scrollPlusDwellSec
 
     LazyColumn(
         modifier = Modifier
@@ -198,6 +213,7 @@ fun AutomationsScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
                         .clickable { expandCtaBuckets = !expandCtaBuckets }
                         .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -221,79 +237,88 @@ fun AutomationsScreen(
                 AnimatedVisibility(visible = expandCtaBuckets) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 10.dp)) {
                         config.ctaBuckets.forEach { bucket ->
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surface,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                bucket.type.title,
-                                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
-                                            )
-                                            Text(
-                                                "${bucket.allActiveKeywords().size} active phrases",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (bucket.enabled) Emerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                            key(bucket.type) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(modifier = Modifier.padding(12.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    bucket.type.title,
+                                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+                                                )
+                                                Text(
+                                                    "${bucket.allActiveKeywords().size} active phrases",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (bucket.enabled) Emerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            Switch(
+                                                checked = bucket.enabled,
+                                                onCheckedChange = { onToggleBucket(bucket.type, it) },
+                                                modifier = Modifier.testTag("cta_bucket_switch_${bucket.type.name.lowercase()}"),
                                             )
                                         }
-                                        Switch(
-                                            checked = bucket.enabled,
-                                            onCheckedChange = { onToggleBucket(bucket.type, it) },
-                                            modifier = Modifier.testTag("cta_bucket_switch_${bucket.type.name.lowercase()}"),
-                                        )
-                                    }
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        bucket.type.defaultKeywords.joinToString(", "),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    if (bucket.customKeywords.isNotEmpty()) {
                                         Spacer(Modifier.height(6.dp))
-                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            bucket.customKeywords.forEach { kw ->
-                                                Surface(
-                                                    shape = RoundedCornerShape(50),
-                                                    color = ElectricBlue.copy(alpha = 0.18f),
-                                                ) {
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        modifier = Modifier
-                                                            .clickable { onRemoveBucketKeyword(bucket.type, kw) }
-                                                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                                        Text(
+                                            bucket.type.defaultKeywords.joinToString(", "),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        if (bucket.customKeywords.isNotEmpty()) {
+                                            Spacer(Modifier.height(6.dp))
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                bucket.customKeywords.forEach { kw ->
+                                                    Surface(
+                                                        shape = RoundedCornerShape(50),
+                                                        color = ElectricBlue.copy(alpha = 0.18f),
                                                     ) {
-                                                        Text(kw, style = MaterialTheme.typography.labelSmall, color = CyanAccent)
-                                                        Spacer(Modifier.width(4.dp))
-                                                        Icon(Icons.Filled.Close, contentDescription = "Remove keyword", tint = CyanAccent, modifier = Modifier.size(12.dp))
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            modifier = Modifier
+                                                                .minimumInteractiveComponentSize()
+                                                                .clickable { onRemoveBucketKeyword(bucket.type, kw) }
+                                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        ) {
+                                                            Text(kw, style = MaterialTheme.typography.labelSmall, color = CyanAccent)
+                                                            Spacer(Modifier.width(4.dp))
+                                                            Icon(Icons.Filled.Close, contentDescription = "Remove keyword", tint = CyanAccent, modifier = Modifier.size(14.dp))
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
-                                    }
-                                    Spacer(Modifier.height(8.dp))
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        val inputVal = kwInputs[bucket.type].orEmpty()
-                                        OutlinedTextField(
-                                            value = inputVal,
-                                            onValueChange = { v -> kwInputs = kwInputs + (bucket.type to v) },
-                                            placeholder = { Text("Add custom button text…") },
-                                            singleLine = true,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        IconButton(
-                                            onClick = {
-                                                if (inputVal.isNotBlank()) {
-                                                    onAddBucketKeyword(bucket.type, inputVal)
-                                                    kwInputs = kwInputs + (bucket.type to "")
-                                                }
-                                            },
-                                        ) {
-                                            Icon(Icons.Filled.Add, contentDescription = "Add keyword", tint = Emerald)
+                                        Spacer(Modifier.height(8.dp))
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            val inputVal = kwInputs[bucket.type].orEmpty()
+                                            OutlinedTextField(
+                                                value = inputVal,
+                                                onValueChange = { v -> kwInputs = kwInputs + (bucket.type to v) },
+                                                placeholder = { Text("Add custom button text...") },
+                                                singleLine = true,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("cta_input_${bucket.type.name.lowercase()}"),
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            IconButton(
+                                                onClick = {
+                                                    val added = onAddBucketKeyword(bucket.type, inputVal)
+                                                    if (added) {
+                                                        kwInputs = kwInputs + (bucket.type to "")
+                                                    }
+                                                },
+                                                modifier = Modifier.testTag("cta_add_btn_${bucket.type.name.lowercase()}"),
+                                            ) {
+                                                Icon(Icons.Filled.Add, contentDescription = "Add keyword", tint = Emerald)
+                                            }
                                         }
                                     }
                                 }
@@ -307,49 +332,76 @@ fun AutomationsScreen(
             }
         }
 
-        // Customize Steps Builder
+        // Customize Steps Builder (Tappable to edit + enable/disable + reorder + delete)
         item {
             AutoPilotCard {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
                         .clickable { expandSteps = !expandSteps },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Customize Steps (${config.steps.size})", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { showAddStepDialog = true }) { Text("+ Add Step", color = CyanAccent) }
+                    Text(
+                        "Customize Steps (${config.steps.count { it.enabled }}/${config.steps.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { showAddStepDialog = true },
+                        modifier = Modifier.testTag("add_step_btn"),
+                    ) { Text("+ Add Step", color = CyanAccent) }
                     Icon(if (expandSteps) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, contentDescription = null)
                 }
                 AnimatedVisibility(visible = expandSteps) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+                        Text(
+                            "Tap any step to customize wait/dwell duration, keywords, or toggle active state.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         config.steps.forEachIndexed { idx, step ->
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surface,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                            key(step.id) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (step.enabled) ElectricBlue.copy(alpha = 0.28f)
+                                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .alpha(if (step.enabled) 1f else 0.55f)
+                                        .testTag("step_card_${step.id}")
+                                        .clickable { editingStep = step },
                                 ) {
-                                    StatusBadge("${idx + 1}", ElectricBlue)
-                                    Spacer(Modifier.width(8.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(step.label, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold))
-                                        Text(
-                                            "${step.action}${if (step.param.isNotEmpty()) " • ${step.param}" else ""}${if (step.optional) " (opt)" else ""}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    IconButton(onClick = { onMoveStep(idx, -1) }) {
-                                        Icon(Icons.Filled.ArrowUpward, contentDescription = "Move up", modifier = Modifier.size(18.dp))
-                                    }
-                                    IconButton(onClick = { onMoveStep(idx, 1) }) {
-                                        Icon(Icons.Filled.ArrowDownward, contentDescription = "Move down", modifier = Modifier.size(18.dp))
-                                    }
-                                    IconButton(onClick = { onDeleteStep(step.id) }) {
-                                        Icon(Icons.Filled.Delete, contentDescription = "Delete step", tint = Crimson, modifier = Modifier.size(18.dp))
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        StatusBadge("${idx + 1}", if (step.enabled) ElectricBlue else Amber)
+                                        Spacer(Modifier.width(8.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(step.label, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold))
+                                            Text(
+                                                "${step.action}${if (step.param.isNotEmpty()) " • ${step.param}" else ""}${if (!step.enabled) " • Disabled" else if (step.optional) " (opt)" else ""}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        IconButton(onClick = { editingStep = step }) {
+                                            Icon(Icons.Filled.Edit, contentDescription = "Edit step", tint = CyanAccent, modifier = Modifier.size(18.dp))
+                                        }
+                                        IconButton(onClick = { onMoveStep(idx, -1) }) {
+                                            Icon(Icons.Filled.ArrowUpward, contentDescription = "Move up", modifier = Modifier.size(18.dp))
+                                        }
+                                        IconButton(onClick = { onMoveStep(idx, 1) }) {
+                                            Icon(Icons.Filled.ArrowDownward, contentDescription = "Move down", modifier = Modifier.size(18.dp))
+                                        }
+                                        IconButton(onClick = { onDeleteStep(step.id) }) {
+                                            Icon(Icons.Filled.Delete, contentDescription = "Delete step", tint = Crimson, modifier = Modifier.size(18.dp))
+                                        }
                                     }
                                 }
                             }
@@ -359,22 +411,117 @@ fun AutomationsScreen(
             }
         }
 
-        // Tabs 1-100, Concurrent Pool 1-12, Refresh & Scroll
+        // Tabs 1-100, Concurrent Pool 1-100, Refresh, Scroll & Dwell (Two-Way Synced!)
         item {
             AutoPilotCard {
-                Text("Tabs, Pool & Timing", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Tabs, Pool & Timing", style = MaterialTheme.typography.titleMedium)
+                    StatusBadge(text = "Cycle ~${estCycleSec}s", color = if (hasTimingConflict) Amber else Emerald)
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Estimated Cycle Time: ~${estCycleSec}s (Scroll ${effScrollSec}s + Dwell ${effDwellSec}s + step overhead)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CyanAccent,
+                )
+
+                if (hasTimingConflict) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Amber.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, Amber.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Filled.Warning, contentDescription = null, tint = Amber, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Refresh (${config.refreshSeconds}s) < Scroll + Dwell (${scrollPlusDwellSec}s). Refresh pauses safely until steps finish.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Amber,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            OutlinedButton(onClick = onSyncRefreshFloor) {
+                                Text("Sync ${estCycleSec}s", maxLines = 1)
+                            }
+                        }
+                    }
+                }
+
                 Spacer(Modifier.height(10.dp))
                 SliderRow("Total Tabs (1–100)", config.tabCount, 1f..100f) { v ->
-                    onUpdateConfig { it.copy(tabCount = v) }
+                    onUpdateConfig {
+                        val clampedTabs = v.coerceIn(1, 100)
+                        it.copy(
+                            tabCount = clampedTabs,
+                            concurrentPool = minOf(it.concurrentPool, clampedTabs).coerceIn(1, 100),
+                        )
+                    }
                 }
-                SliderRow("Concurrent Pool (1–12)", config.concurrentPool, 1f..12f) { v ->
-                    onUpdateConfig { it.copy(concurrentPool = v) }
+                SliderRow("Concurrent Pool (1–100)", config.concurrentPool, 1f..100f) { v ->
+                    onUpdateConfig {
+                        val clampedPool = v.coerceIn(1, 100)
+                        it.copy(
+                            concurrentPool = clampedPool,
+                            tabCount = maxOf(it.tabCount, clampedPool).coerceIn(1, 100),
+                        )
+                    }
                 }
-                SliderRow("Refresh Interval (s)", config.refreshSeconds, 10f..180f) { v ->
+                AnimatedVisibility(visible = config.concurrentPool > 12) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Amber.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, Amber.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp, bottom = 6.dp)
+                            .testTag("high_pool_ram_hint"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Filled.Warning,
+                                contentDescription = "High RAM usage warning",
+                                tint = Amber,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "High RAM usage (>12 tabs may slow down or reload background WebViews)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Amber,
+                            )
+                        }
+                    }
+                }
+                SliderRow("Refresh Interval (s)", config.refreshSeconds, 10f..420f) { v ->
                     onUpdateConfig { it.copy(refreshSeconds = v) }
                 }
-                SliderRow("Scroll Duration (s)", config.scrollSeconds, 3f..45f) { v ->
+                SliderRow("Scroll Duration (s)", config.scrollSeconds, 3f..60f) { v ->
                     onUpdateConfig { it.copy(scrollSeconds = v) }
+                }
+                SliderRow("Dwell Time (s)", config.dwellSeconds, 5f..300f) { v ->
+                    onUpdateConfig { it.copy(dwellSeconds = v) }
+                }
+                ToggleRow("Auto-sync Refresh >= Cycle floor", config.autoSyncRefreshFloor) { v ->
+                    onUpdateConfig { it.copy(autoSyncRefreshFloor = v) }
+                }
+                SliderRow("Rounds Limit (0 = Unlimited)", config.roundsLimit, 0f..50f) { v ->
+                    onUpdateConfig { it.copy(roundsLimit = v) }
+                }
+                SliderRow("Time Limit Min (0 = Unlimited)", config.timeLimitMinutes, 0f..120f) { v ->
+                    onUpdateConfig { it.copy(timeLimitMinutes = v) }
                 }
             }
         }
@@ -431,6 +578,7 @@ fun AutomationsScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
                         .clickable { expandAdvanced = !expandAdvanced }
                         .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -478,11 +626,34 @@ fun AutomationsScreen(
     }
 
     if (showAddStepDialog) {
-        AddStepDialog(
+        StepEditorDialog(
+            title = "Add Automation Step",
+            confirmText = "Add",
+            initialStep = AutomationStepItem(
+                id = "",
+                action = "Wait",
+                label = "Custom Dwell Wait",
+                param = "60s",
+                optional = false,
+                enabled = true,
+            ),
             onDismiss = { showAddStepDialog = false },
-            onAdd = { action, label, param, opt ->
-                onAddStep(action, label, param, opt)
+            onSave = { step ->
+                onAddStep(step.action, step.label, step.param, step.optional)
                 showAddStepDialog = false
+            },
+        )
+    }
+
+    editingStep?.let { targetStep ->
+        StepEditorDialog(
+            title = "Edit Automation Step",
+            confirmText = "Save",
+            initialStep = targetStep,
+            onDismiss = { editingStep = null },
+            onSave = { updated ->
+                onUpdateStep(updated)
+                editingStep = null
             },
         )
     }
@@ -496,7 +667,7 @@ private fun SliderRow(label: String, value: Int, range: ClosedFloatingPointRange
             Text(value.toString(), style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold), color = CyanAccent)
         }
         Slider(
-            value = value.toFloat(),
+            value = value.toFloat().coerceIn(range.start, range.endInclusive),
             onValueChange = { onChange(it.roundToInt()) },
             valueRange = range,
         )
@@ -517,36 +688,96 @@ private fun ToggleRow(label: String, checked: Boolean, onToggle: (Boolean) -> Un
 }
 
 @Composable
-private fun AddStepDialog(
+private fun StepEditorDialog(
+    title: String,
+    confirmText: String,
+    initialStep: AutomationStepItem,
     onDismiss: () -> Unit,
-    onAdd: (String, String, String, Boolean) -> Unit,
+    onSave: (AutomationStepItem) -> Unit,
 ) {
-    var action by remember { mutableStateOf("Click CTA") }
-    var label by remember { mutableStateOf("Click Custom Offer Button") }
-    var param by remember { mutableStateOf("claim bonus, সংগ্রহ করুন") }
-    var optional by remember { mutableStateOf(false) }
+    var action by remember(initialStep.id) { mutableStateOf(initialStep.action) }
+    var label by remember(initialStep.id) { mutableStateOf(initialStep.label) }
+    var param by remember(initialStep.id) { mutableStateOf(initialStep.param) }
+    var optional by remember(initialStep.id) { mutableStateOf(initialStep.optional) }
+    var enabled by remember(initialStep.id) { mutableStateOf(initialStep.enabled) }
+
     val actions = listOf("Open URL", "Scroll", "Click CTA", "Wait", "Extract Data", "Custom JS")
+    val durationPresets = listOf("5s", "30s", "60s", "120s", "180s")
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add Automation Step") },
+        title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     actions.forEach { a ->
-                        FilterChip(selected = action == a, onClick = { action = a }, label = { Text(a) })
+                        FilterChip(
+                            selected = action == a,
+                            onClick = { action = a },
+                            label = { Text(a) },
+                        )
                     }
                 }
-                OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("Step Label") }, singleLine = true)
-                OutlinedTextField(value = param, onValueChange = { param = it }, label = { Text("Keywords / Param") })
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("Step Label") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (action == "Wait" || action == "Scroll") {
+                    Text("Quick Duration Presets", style = MaterialTheme.typography.labelSmall, color = CyanAccent)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        durationPresets.forEach { preset ->
+                            FilterChip(
+                                selected = param.trim().equals(preset, ignoreCase = true),
+                                onClick = { param = preset },
+                                label = { Text(preset) },
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = param,
+                    onValueChange = { param = it },
+                    label = {
+                        Text(
+                            when (action) {
+                                "Wait", "Scroll" -> "Duration (e.g. 60s)"
+                                "Open URL" -> "Override URL (blank = Target URLs)"
+                                "Click CTA" -> "Extra Keywords (comma-separated)"
+                                "Custom JS" -> "JS Snippet (blank = Mode JS)"
+                                else -> "Target Fields / Param"
+                            },
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                ToggleRow("Step enabled", enabled) { enabled = it }
                 ToggleRow("Optional step", optional) { optional = it }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onAdd(action, label, param, optional) },
+                onClick = {
+                    onSave(
+                        initialStep.copy(
+                            action = action,
+                            label = label,
+                            param = param,
+                            optional = optional,
+                            enabled = enabled,
+                        ),
+                    )
+                },
                 colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
-            ) { Text("Add") }
+            ) { Text(confirmText) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )

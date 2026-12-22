@@ -1,8 +1,8 @@
 package com.example.shizuku
 
 import android.os.Process
-import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 class ShizukuProbeUserService : IShizukuProbeService.Stub() {
@@ -17,7 +17,7 @@ class ShizukuProbeUserService : IShizukuProbeService.Stub() {
 
     override fun execShellCommand(command: String): String {
         val safe = command.trim()
-        if (safe.isEmpty()) return "Empty command"
+        if (safe.isEmpty()) return "ERR: Empty command"
         return exec(safe)
     }
 
@@ -26,13 +26,22 @@ class ShizukuProbeUserService : IShizukuProbeService.Stub() {
     }
 
     private fun exec(cmd: String): String {
-        return runCatching {
-            val p = ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start()
-            val out = BufferedReader(InputStreamReader(p.inputStream)).readText()
-            p.waitFor()
+        var process: java.lang.Process? = null
+        return try {
+            process = ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start()
+            val out = InputStreamReader(process.inputStream).use { it.readText() }
+            val finished = process.waitFor(6, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                return "ERR: Command timed out in UID 2000 UserService"
+            }
             out
-        }.getOrElse { ex ->
+        } catch (ex: Exception) {
             "ERR: ${ex.message ?: ex.javaClass.simpleName}"
+        } finally {
+            runCatching { process?.inputStream?.close() }
+            runCatching { process?.outputStream?.close() }
+            runCatching { process?.destroy() }
         }
     }
 }

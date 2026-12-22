@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -34,6 +33,7 @@ import com.example.ui.AppScreen
 import com.example.ui.AutoPilotViewModel
 import com.example.ui.components.AutoPilotBottomBar
 import com.example.ui.components.AutoPilotTopBar
+import com.example.ui.components.PrivilegeDiagnosticDialog
 import com.example.ui.screens.AutomationsScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
@@ -69,11 +69,14 @@ class MainActivity : ComponentActivity() {
             val isRunningAudit by viewModel.isRunningAudit.collectAsStateWithLifecycle()
             val rootResult by viewModel.rootResult.collectAsStateWithLifecycle()
             val shizukuResult by viewModel.shizukuResult.collectAsStateWithLifecycle()
+            val shizukuState by viewModel.shizukuState.collectAsStateWithLifecycle()
+            val privilegeStatus by viewModel.privilegeStatus.collectAsStateWithLifecycle()
             val uniqueDeviceCount by viewModel.uniqueDeviceCounter.collectAsStateWithLifecycle()
             val showPermGate by viewModel.showPermissionGate.collectAsStateWithLifecycle()
             val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
 
             var pendingVpnIntent by remember { mutableStateOf<Intent?>(null) }
+            var showPrivilegeDialog by remember { mutableStateOf(false) }
             val snackbarHostState = remember { SnackbarHostState() }
 
             // Reactive FLAG_SECURE privacy toggle (Layer 10)
@@ -160,6 +163,8 @@ class MainActivity : ComponentActivity() {
                         if (showChromeBars) {
                             AutoPilotTopBar(
                                 tunnelState = vpnState.tunnelState,
+                                privilegeStatus = privilegeStatus,
+                                onPrivilegeClick = { showPrivilegeDialog = true },
                                 onVpnClick = { viewModel.navigateTo(AppScreen.VPN) },
                                 onAvatarClick = { viewModel.navigateTo(AppScreen.PROFILE) },
                             )
@@ -186,8 +191,10 @@ class MainActivity : ComponentActivity() {
                                     presets = viewModel.presets,
                                     uniqueDeviceCounter = uniqueDeviceCount,
                                     onUpdateConfig = viewModel::updateDraftConfig,
+                                    onSyncRefreshFloor = viewModel::syncRefreshFloorNow,
                                     onApplyPreset = viewModel::applyPreset,
                                     onAddStep = viewModel::addCustomStep,
+                                    onUpdateStep = viewModel::updateStep,
                                     onMoveStep = viewModel::moveStep,
                                     onDeleteStep = viewModel::deleteStep,
                                     onToggleBucket = viewModel::toggleCtaBucket,
@@ -219,6 +226,8 @@ class MainActivity : ComponentActivity() {
                                     onSwitchDevice = { viewModel.switchDeviceProfileForTab(it) },
                                     onClearCache = { viewModel.clearCacheForCurrentApp() },
                                     onScanResult = viewModel::reportWebViewScanResult,
+                                    onTabTelemetry = viewModel::reportTabTelemetry,
+                                    onTabPhase = viewModel::reportTabPhase,
                                     onChallengeCleared = viewModel::markTabChallengeCleared,
                                     onToast = viewModel::showToast,
                                 )
@@ -257,6 +266,8 @@ class MainActivity : ComponentActivity() {
 
                                 AppScreen.PROFILE -> ProfileScreen(
                                     prefs = prefs,
+                                    privilegeStatus = privilegeStatus,
+                                    shizukuState = shizukuState,
                                     rootResult = rootResult,
                                     shizukuResult = shizukuResult,
                                     onUpdatePrefs = viewModel::updateProfilePrefs,
@@ -292,6 +303,20 @@ class MainActivity : ComponentActivity() {
                             },
                             onRequestVpn = { requestConnectVpn(null) },
                             onContinue = viewModel::dismissPermissionGate,
+                        )
+                    }
+
+                    if (showPrivilegeDialog) {
+                        PrivilegeDiagnosticDialog(
+                            privilegeStatus = privilegeStatus,
+                            shizukuState = shizukuState,
+                            rootResult = rootResult,
+                            shizukuResult = shizukuResult,
+                            starterGuide = viewModel.getShizukuStarterGuide(),
+                            onDismiss = { showPrivilegeDialog = false },
+                            onProbeRoot = viewModel::runRootProbe,
+                            onProbeShizuku = viewModel::runShizukuProbe,
+                            onRequestShizukuPermission = viewModel::requestShizukuPermission,
                         )
                     }
                 }

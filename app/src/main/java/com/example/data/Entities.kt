@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.example.stealth.DevicePoolFilter
 import com.example.stealth.DeviceProfile
+import java.text.Normalizer
 
 @Entity(tableName = "proxy_nodes")
 data class ProxyNodeEntity(
@@ -110,11 +111,39 @@ data class CtaBucketConfig(
 ) {
     fun allActiveKeywords(): List<String> {
         if (!enabled) return emptyList()
-        return (type.defaultKeywords + customKeywords)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
+        val seen = LinkedHashSet<String>()
+        val result = ArrayList<String>()
+        for (raw in type.defaultKeywords + customKeywords) {
+            val clean = normalizeKeywordDisplay(raw)
+            if (clean.isEmpty()) continue
+            val key = normalizeKeywordKey(clean)
+            if (seen.add(key)) {
+                result.add(clean)
+            }
+        }
+        return result
     }
+}
+
+fun normalizeKeywordDisplay(raw: String): String {
+    val stripped = raw
+        .replace("\u200B", "")
+        .replace("\u200C", "")
+        .replace("\u200D", "")
+        .replace("\uFEFF", "")
+    return Normalizer.normalize(stripped, Normalizer.Form.NFC)
+        .replace(Regex("\\s+"), " ")
+        .trim()
+}
+
+fun normalizeKeywordKey(raw: String): String =
+    normalizeKeywordDisplay(raw).lowercase()
+
+fun parseStepDurationSeconds(param: String): Int? {
+    val trimmed = param.trim()
+    if (trimmed.isEmpty()) return null
+    val match = Regex("(\\d+)\\s*s?$", RegexOption.IGNORE_CASE).find(trimmed) ?: return null
+    return match.groupValues[1].toIntOrNull()?.coerceIn(1, 600)
 }
 
 data class AutomationStepItem(
@@ -123,6 +152,7 @@ data class AutomationStepItem(
     val label: String,
     val param: String = "",
     val optional: Boolean = false,
+    val enabled: Boolean = true,
 )
 
 data class AutomationPreset(
@@ -139,9 +169,10 @@ data class AutomationConfig(
     val customJs: String = "// Runs after document_start stealth\nconsole.log('AutoPilot v7 ready');",
     val tabCount: Int = 4,
     val concurrentPool: Int = 4,
-    val refreshSeconds: Int = 30,
+    val refreshSeconds: Int = 80,
     val scrollSeconds: Int = 10,
-    val dwellSeconds: Int = 5,
+    val dwellSeconds: Int = 60,
+    val autoSyncRefreshFloor: Boolean = true,
     val devicePoolFilter: DevicePoolFilter = DevicePoolFilter.MIXED_AUTO,
     val useProxyIfConnected: Boolean = true,
     val autoRotateOnRound: Boolean = false,
@@ -164,7 +195,45 @@ data class AutomationConfig(
         CtaBucketConfig(type = it, enabled = it != CtaBucketType.BUY_GUARDED)
     },
     val extraStepKeywords: List<String> = emptyList(),
-)
+) {
+    fun effectiveScrollSeconds(): Int {
+        val scrollStep = steps.firstOrNull { it.enabled && it.action == "Scroll" }
+        return scrollStep?.let { parseStepDurationSeconds(it.param) }?.coerceIn(3, 120)
+            ?: scrollSeconds.coerceIn(3, 120)
+    }
+
+    fun effectiveDwellSeconds(): Int {
+        val waitStep = steps.firstOrNull { it.enabled && it.action == "Wait" }
+        return waitStep?.let { parseStepDurationSeconds(it.param) }?.coerceIn(5, 300)
+            ?: dwellSeconds.coerceIn(5, 300)
+    }
+
+    fun scrollPlusDwellSeconds(): Int {
+        val hasScroll = steps.none { it.action == "Scroll" } || steps.any { it.enabled && it.action == "Scroll" }
+        val hasWait = steps.none { it.action == "Wait" } || steps.any { it.enabled && it.action == "Wait" }
+        val s = if (hasScroll && mode != AutomationMode.MONITOR_EXTRACT && mode != AutomationMode.AUTO_CLICK) effectiveScrollSeconds() else 0
+        val w = if (hasWait) effectiveDwellSeconds() else 0
+        return s + w
+    }
+
+    fun estimateCycleSeconds(): Int {
+        val enabledSteps = steps.filter { it.enabled }
+        if (enabledSteps.isEmpty()) return scrollPlusDwellSeconds() + 5
+        var total = 0
+        for (step in enabledSteps) {
+            total += when (step.action) {
+                "Open URL" -> 3
+                "Scroll" -> parseStepDurationSeconds(step.param) ?: scrollSeconds
+                "Click CTA" -> 4
+                "Wait" -> parseStepDurationSeconds(step.param) ?: dwellSeconds
+                "Extract Data" -> 1
+                "Custom JS" -> 1
+                else -> 2
+            }
+        }
+        return maxOf(total + 2, scrollPlusDwellSeconds() + 5)
+    }
+}
 
 enum class TabStatus(val label: String) {
     QUEUED("Queued"),
@@ -177,10 +246,26 @@ enum class TabStatus(val label: String) {
     STOPPED("Stopped"),
 }
 
+enum class TabCyclePhase(val label: String) {
+    IDLE("Idle"),
+    LOADING("Loading"),
+    SCROLLING("Scrolling"),
+    SCANNING_CTA("Scanning CTA"),
+    DWELLING("Dwelling"),
+    RETURNING("Returning"),
+    EXTRACTING("Extracting"),
+    COOLDOWN("Cooldown"),
+    CHALLENGE("Challenge"),
+    STOPPED("Stopped"),
+}
+
 data class AutomationTabState(
     val tabIndex: Int, // 1..100
     val url: String,
     val status: TabStatus = TabStatus.QUEUED,
+    val cyclePhase: TabCyclePhase = TabCyclePhase.IDLE,
+    val dwellRemainingSec: Int = 0,
+    val originalUrl: String = url,
     val loadTimeMs: Long = 0L,
     val uptimeSec: Long = 0L,
     val refreshes: Int = 0,
@@ -201,12 +286,12 @@ fun defaultAutomationPresets(): List<AutomationPreset> = listOf(
         id = "full_auto",
         name = "Full Auto Agent",
         mode = AutomationMode.AUTO_AGENT,
-        description = "Eased human scroll, Shadow DOM & iframe CTA scan, safe auto-click + dwell",
+        description = "Eased human scroll, Shadow DOM & iframe CTA scan, safe auto-click + 60s dwell",
         steps = listOf(
             AutomationStepItem("s1", "Open URL", "Open Target URL", ""),
             AutomationStepItem("s2", "Scroll", "Human Eased Scroll", "10s"),
             AutomationStepItem("s3", "Click CTA", "Scan & Click CTA Buckets", "EN + BN"),
-            AutomationStepItem("s4", "Wait", "Dwell & Auto-Return", "5s"),
+            AutomationStepItem("s4", "Wait", "Dwell & Auto-Return", "60s"),
             AutomationStepItem("s5", "Extract Data", "Extract Title & CTAs", "title,links"),
         ),
     ),
@@ -218,7 +303,7 @@ fun defaultAutomationPresets(): List<AutomationPreset> = listOf(
         steps = listOf(
             AutomationStepItem("a1", "Open URL", "Open Target URL", ""),
             AutomationStepItem("a2", "Click CTA", "Immediate CTA Scan", "ShadowDOM+iframe"),
-            AutomationStepItem("a3", "Wait", "Post-Click Dwell", "6s"),
+            AutomationStepItem("a3", "Wait", "Post-Click Dwell", "60s"),
         ),
     ),
     AutomationPreset(
@@ -229,7 +314,7 @@ fun defaultAutomationPresets(): List<AutomationPreset> = listOf(
         steps = listOf(
             AutomationStepItem("d1", "Open URL", "Open Article", ""),
             AutomationStepItem("d2", "Scroll", "Deep Read Scroll", "18s"),
-            AutomationStepItem("d3", "Wait", "Read Pause", "8s"),
+            AutomationStepItem("d3", "Wait", "Read Pause", "60s"),
             AutomationStepItem("d4", "Click CTA", "Safe Next/Learn More", "optional", optional = true),
         ),
     ),
@@ -240,9 +325,9 @@ fun defaultAutomationPresets(): List<AutomationPreset> = listOf(
         description = "Explores navigation links, menus, and safe offer/started buttons",
         steps = listOf(
             AutomationStepItem("e1", "Open URL", "Open Hub URL", ""),
-            AutomationStepItem("e2", "Scroll", "Explore Page", "8s"),
+            AutomationStepItem("e2", "Scroll", "Explore Page", "10s"),
             AutomationStepItem("e3", "Click CTA", "Click Explore/See Offer", "EN + BN"),
-            AutomationStepItem("e4", "Wait", "Dwell on Destination", "5s"),
+            AutomationStepItem("e4", "Wait", "Dwell on Destination", "60s"),
         ),
     ),
     AutomationPreset(
@@ -253,7 +338,7 @@ fun defaultAutomationPresets(): List<AutomationPreset> = listOf(
         steps = listOf(
             AutomationStepItem("m1", "Open URL", "Open Monitored URL", ""),
             AutomationStepItem("m2", "Extract Data", "Snapshot DOM & CTAs", "json"),
-            AutomationStepItem("m3", "Wait", "Refresh Interval", "30s"),
+            AutomationStepItem("m3", "Wait", "Dwell & Auto-Return", "30s"),
         ),
     ),
 )

@@ -122,30 +122,39 @@ jobs:
           echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
 
+          AGP_VER="$(grep -E '^agp\s*=' gradle/libs.versions.toml | sed -E 's/.*"([^"]+)".*/\1/' | head -n 1 || echo "0.0.0")"
+          echo "Detected AGP version: $AGP_VER"
+          AGP_MAJOR="$(echo "$AGP_VER" | cut -d. -f1)"
+          AGP_MINOR="$(echo "$AGP_VER" | cut -d. -f2)"
+          AGP_GE_89=false
+          if [ "${AGP_MAJOR:-0}" -gt 8 ] || { [ "${AGP_MAJOR:-0}" -eq 8 ] && [ "${AGP_MINOR:-0}" -ge 9 ]; }; then
+            AGP_GE_89=true
+          fi
+
           PACKAGES=("platform-tools" "platforms;android-35" "build-tools;35.0.0")
 
-          # Auto-detect compileSdk from app/build.gradle.kts (handles compileSdk = 35/36/37 & release(37) DSL)
-          DETECTED_SDK=""
-          if [ -f "app/build.gradle.kts" ]; then
-            DETECTED_SDK="$(grep -oE 'release\(([0-9]+)\)' app/build.gradle.kts | grep -oE '[0-9]+' | head -n 1 || true)"
-            if [ -z "$DETECTED_SDK" ]; then
-              DETECTED_SDK="$(grep -oE 'compileSdk\s*=?\s*([0-9]+)' app/build.gradle.kts | grep -oE '[0-9]+' | head -n 1 || true)"
+          if [ "${USE_SDK_36}" = "true" ]; then
+            if [ "$AGP_GE_89" = "true" ]; then
+              PACKAGES+=("platforms;android-36" "build-tools;36.0.0")
+            else
+              echo "::warning::USE_SDK_36=true ignored because AGP $AGP_VER < 8.9.0; staying on SDK 35 baseline."
             fi
           fi
 
-          if [ -n "$DETECTED_SDK" ] && [ "$DETECTED_SDK" != "35" ]; then
-            echo "Detected project compileSdk: $DETECTED_SDK"
-            PACKAGES+=("platforms;android-${DETECTED_SDK}")
-            PACKAGES+=("build-tools;${DETECTED_SDK}.0.0")
-          elif [ "${USE_SDK_36}" = "true" ]; then
-            PACKAGES+=("platforms;android-36")
-            PACKAGES+=("build-tools;36.0.0")
+          if [ "${AGP_MAJOR:-0}" -ge 9 ]; then
+            PACKAGES+=("platforms;android-36" "build-tools;36.0.0" "platforms;android-37" "build-tools;37.0.0")
           fi
 
           for pkg in "${PACKAGES[@]}"; do
             echo "Installing SDK package: $pkg"
-            "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "$pkg" || echo "::warning::Could not install $pkg (continuing with available SDKs)."
+            if ! "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "$pkg"; then
+              echo "::warning::Could not install $pkg; build will automatically fall back to available installed SDK."
+            fi
           done
+
+          if [ "${USE_SDK_36}" = "true" ] && [ ! -d "$SDK_DIR/platforms/android-36" ]; then
+            echo "::warning::platforms;android-36 not installed; staying on SDK 35 baseline."
+          fi
 
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"

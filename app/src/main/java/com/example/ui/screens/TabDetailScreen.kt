@@ -42,12 +42,14 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,7 +58,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.AutoPilotApp
 import com.example.automation.AgentScriptBuilder
 import com.example.automation.WebViewHardeningManager
+import com.example.data.AutomationMode
+import com.example.data.TabCyclePhase
 import com.example.data.TabStatus
+import com.example.data.parseStepDurationSeconds
 import com.example.stealth.StealthConfig
 import com.example.ui.AutomationSessionUiState
 import com.example.ui.components.AutoPilotCard
@@ -68,7 +73,12 @@ import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.Emerald
 import com.example.vpn.LeakGuardSnapshot
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -81,16 +91,26 @@ fun TabDetailScreen(
     onSwitchDevice: (Int) -> Unit,
     onClearCache: () -> Unit,
     onScanResult: (Int, String?) -> Unit,
+    onTabTelemetry: (Int, Long, Boolean, String?) -> Unit,
+    onTabPhase: (Int, TabCyclePhase, Int, String?) -> Unit,
     onChallengeCleared: (Int) -> Unit,
     onToast: (String) -> Unit,
 ) {
-    val context = LocalContext.current
     var fullscreen by remember { mutableStateOf(false) }
     var currentUrl by remember { mutableStateOf("") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var pageLoadedSignal by remember { mutableStateOf(0) }
+    var loadStartedMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var lastHandledReloadSignal by remember { mutableLongStateOf(0L) }
+    var lastBridgeClickAtMs by remember { mutableLongStateOf(0L) }
+
+    val pageLoadedCountFlow = remember { MutableStateFlow(0) }
+    var pageLoadedCount by remember { mutableIntStateOf(0) }
+    var renderRecoveryGen by remember { mutableIntStateOf(0) }
+
     val selectedTab = session.tabs.firstOrNull { it.tabIndex == session.selectedTabIndex } ?: session.tabs.firstOrNull()
     val zeroLeakGuard = remember { AutoPilotApp.instance.zeroLeakGuard }
+    val latestSession by rememberUpdatedState(session)
+    val latestWebViewRef by rememberUpdatedState(webViewRef)
 
     if (selectedTab == null) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -103,40 +123,224 @@ fun TabDetailScreen(
         return
     }
 
+    suspend fun awaitWhilePaused() {
+        while (latestSession.isRunning && latestSession.isPaused) {
+            delay(400L)
+        }
+    }
+
+    suspend fun delayPauseAware(seconds: Int, onTick: (Int) -> Unit) {
+        val safeSec = seconds.coerceAtLeast(1)
+        for (rem in safeSec downTo 1) {
+            if (!latestSession.isRunning) return
+            awaitWhilePaused()
+            onTick(rem)
+            delay(1000L)
+        }
+    }
+
+    suspend fun evaluateJsAwait(wv: WebView, script: String, timeoutMs: Long = 6_000L): String? {
+        val def = CompletableDeferred<String?>()
+        withContext(Dispatchers.Main) {
+            runCatching {
+                wv.evaluateJavascript(script) { value ->
+                    if (!def.isCompleted) def.complete(value)
+                }
+            }.onFailure {
+                if (!def.isCompleted) def.complete(null)
+            }
+        }
+        return withTimeoutOrNull(timeoutMs) { def.await() }
+    }
+
     // Trigger reload safely respecting ZeroLeakGuard
-    LaunchedEffect(session.reloadSignal) {
-        if (session.reloadSignal > 0L) {
+    LaunchedEffect(session.reloadSignal, webViewRef) {
+        if (session.reloadSignal > 0L && session.reloadSignal != lastHandledReloadSignal) {
             val wv = webViewRef ?: return@LaunchedEffect
+            lastHandledReloadSignal = session.reloadSignal
             wv.settings.blockNetworkLoads = zeroLeakGuard.shouldBlockWebViewLoads()
             if (!zeroLeakGuard.shouldBlockWebViewLoads()) {
-                wv.reload()
+                loadStartedMs = System.currentTimeMillis()
+                wv.loadUrl(selectedTab.originalUrl)
             } else {
                 onToast("Reload blocked by Zero-Leak Kill Switch (connect proxy first).")
             }
         }
     }
 
-    // Guaranteed CTA Bucket Auto-Click loop after page load + periodic MutationObserver rescan
-    LaunchedEffect(selectedTab.tabIndex, pageLoadedSignal, session.isPaused, session.isRunning) {
-        if (!session.isRunning || session.isPaused) return@LaunchedEffect
-        val wv = webViewRef ?: return@LaunchedEffect
+    // Strict Sequential Coroutine State Machine per active tab cycle:
+    // LOADING -> CUSTOM_JS -> SCROLLING -> SCANNING_CTA -> DWELLING -> RETURNING -> EXTRACTING -> COOLDOWN
+    // Keyed by roundNumber/reloadSignal (NOT pageLoadedCount or renderRecoveryGen) so CTA clicks & renderer recovery NEVER cancel Dwell!
+    LaunchedEffect(
+        selectedTab.tabIndex,
+        selectedTab.profile.signature,
+        session.roundNumber,
+        session.reloadSignal,
+        session.isRunning,
+    ) {
+        if (!session.isRunning) return@LaunchedEffect
+        var waitWebViewMs = 0L
+        while (latestWebViewRef == null && latestSession.isRunning && waitWebViewMs < 5_000L) {
+            delay(50L)
+            waitWebViewMs += 50L
+        }
+        if (latestWebViewRef == null || !latestSession.isRunning) return@LaunchedEffect
         val cfg = session.activeConfig
-        if (pageLoadedSignal <= 0) return@LaunchedEffect
-        val scrollScript = AgentScriptBuilder.buildHumanScrollScript((cfg.scrollSeconds * 400).coerceIn(1200, 6000))
-        wv.evaluateJavascript(scrollScript, null)
-        delay(1200L)
-        val ctaScript = AgentScriptBuilder.buildGuaranteedCtaAutoClickScript(
-            buckets = cfg.ctaBuckets,
-            extraKeywords = cfg.extraStepKeywords,
-            checkoutSafetyGuard = cfg.checkoutSafetyGuard,
-            pauseOnCaptcha = cfg.pauseOnCaptcha,
-        )
-        // Scan up to 3 times to catch SPA / Shadow DOM hydrated buttons
-        repeat(3) {
-            wv.evaluateJavascript(ctaScript) { rawJson ->
-                onScanResult(selectedTab.tabIndex, rawJson)
+        val tabIdx = selectedTab.tabIndex
+        val originUrl = selectedTab.originalUrl
+
+        val baselineLoads = pageLoadedCountFlow.value
+        onTabPhase(tabIdx, TabCyclePhase.LOADING, 0, "Loading target URL...")
+        if (baselineLoads == 0) {
+            withTimeoutOrNull(25_000L) {
+                pageLoadedCountFlow.first { it > 0 }
             }
-            delay(2500L)
+        } else {
+            delay(400L)
+        }
+        if (!latestSession.isRunning) return@LaunchedEffect
+
+        val activeSteps = cfg.steps.filter { it.enabled }.ifEmpty {
+            listOf(
+                com.example.data.AutomationStepItem("fb_open", "Open URL", "Open Target URL", ""),
+                com.example.data.AutomationStepItem("fb_scroll", "Scroll", "Human Eased Scroll", "${cfg.scrollSeconds}s"),
+                com.example.data.AutomationStepItem("fb_cta", "Click CTA", "Scan & Click CTA Buckets", "EN + BN"),
+                com.example.data.AutomationStepItem("fb_wait", "Wait", "Dwell & Auto-Return", "${cfg.dwellSeconds}s"),
+                com.example.data.AutomationStepItem("fb_ext", "Extract Data", "Extract Title & CTAs", "title,links"),
+            )
+        }
+
+        var ranCustomJs = false
+        var hitChallenge = false
+
+        for (step in activeSteps) {
+            if (!latestSession.isRunning || hitChallenge) break
+            awaitWhilePaused()
+
+            when (step.action) {
+                "Open URL" -> {
+                    onTabPhase(tabIdx, TabCyclePhase.LOADING, 0, "Verified ${step.label}")
+                    val target = step.param.trim()
+                    if ((target.startsWith("http://") || target.startsWith("https://")) && target != currentUrl) {
+                        val before = pageLoadedCountFlow.value
+                        val activeWv = latestWebViewRef
+                        if (activeWv != null) {
+                            withContext(Dispatchers.Main) {
+                                if (!zeroLeakGuard.shouldBlockWebViewLoads()) {
+                                    loadStartedMs = System.currentTimeMillis()
+                                    activeWv.loadUrl(target)
+                                }
+                            }
+                            withTimeoutOrNull(20_000L) {
+                                pageLoadedCountFlow.first { it > before }
+                            }
+                        }
+                    }
+                }
+
+                "Custom JS" -> {
+                    ranCustomJs = true
+                    val customCode = step.param.trim().ifEmpty { cfg.customJs }
+                    val res = latestWebViewRef?.let { evaluateJsAwait(it, AgentScriptBuilder.buildCustomJsScript(customCode)) }
+                    onTabTelemetry(tabIdx, 0L, false, "Custom JS: ${res?.take(48) ?: "ok"}")
+                    delay(600L)
+                }
+
+                "Scroll" -> {
+                    if (cfg.mode == AutomationMode.MONITOR_EXTRACT || cfg.mode == AutomationMode.AUTO_CLICK) {
+                        continue
+                    }
+                    val scrollSec = (parseStepDurationSeconds(step.param) ?: cfg.scrollSeconds).coerceIn(3, 120)
+                    onTabPhase(tabIdx, TabCyclePhase.SCROLLING, scrollSec, "Scrolling ${scrollSec}s...")
+                    val scriptDurMs = (scrollSec * 1000).coerceIn(1500, 60_000)
+                    latestWebViewRef?.let { evaluateJsAwait(it, AgentScriptBuilder.buildHumanScrollScript(scriptDurMs)) }
+                    onTabTelemetry(tabIdx, 0L, true, "Scrolling (${scrollSec}s)")
+                    delayPauseAware(scrollSec) { rem ->
+                        onTabPhase(tabIdx, TabCyclePhase.SCROLLING, rem, "Scrolling (${rem}s left)")
+                    }
+                }
+
+                "Click CTA" -> {
+                    val stepKeywords = step.param
+                        .split(",")
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() && !it.equals("EN + BN", ignoreCase = true) && !it.equals("optional", ignoreCase = true) }
+                    val ctaScript = AgentScriptBuilder.buildGuaranteedCtaAutoClickScript(
+                        buckets = cfg.ctaBuckets,
+                        extraKeywords = (cfg.extraStepKeywords + stepKeywords).distinct(),
+                        checkoutSafetyGuard = cfg.checkoutSafetyGuard,
+                        pauseOnCaptcha = cfg.pauseOnCaptcha,
+                    )
+                    onTabPhase(tabIdx, TabCyclePhase.SCANNING_CTA, 0, "Scanning CTA Buckets (EN + বাংলা)...")
+                    val bridgeBefore = lastBridgeClickAtMs
+                    for (attempt in 1..6) {
+                        if (!latestSession.isRunning) break
+                        awaitWhilePaused()
+                        if (lastBridgeClickAtMs > bridgeBefore) {
+                            break
+                        }
+                        val rawJson = latestWebViewRef?.let { evaluateJsAwait(it, ctaScript) }
+                        onScanResult(tabIdx, rawJson)
+                        val parsed = AgentScriptBuilder.parseEvaluateJsonResult(rawJson)
+                        if (parsed.challengeDetected) {
+                            hitChallenge = true
+                            onTabPhase(tabIdx, TabCyclePhase.CHALLENGE, 0, "Challenge (${parsed.challengeType})")
+                            break
+                        }
+                        if (parsed.clicked) {
+                            break
+                        }
+                        delay(1800L)
+                    }
+                }
+
+                "Wait" -> {
+                    val dwellSec = (parseStepDurationSeconds(step.param) ?: cfg.dwellSeconds).coerceIn(5, 300)
+                    delayPauseAware(dwellSec) { rem ->
+                        onTabPhase(tabIdx, TabCyclePhase.DWELLING, rem, "Dwelling ${rem}s (${step.label})")
+                    }
+                    if (!latestSession.isRunning) break
+                    // Auto-Return after Dwell completes if navigated away from original URL
+                    val returnWv = latestWebViewRef
+                    val loadedUrl = if (returnWv != null) {
+                        withContext(Dispatchers.Main) { returnWv.url ?: currentUrl }
+                    } else currentUrl
+                    val canGoBack = if (returnWv != null) {
+                        withContext(Dispatchers.Main) { returnWv.canGoBack() }
+                    } else false
+                    if (returnWv != null && loadedUrl.isNotEmpty() && loadedUrl != originUrl) {
+                        onTabPhase(tabIdx, TabCyclePhase.RETURNING, 0, "Returning to target URL...")
+                        val beforeReturn = pageLoadedCountFlow.value
+                        withContext(Dispatchers.Main) {
+                            if (canGoBack) {
+                                returnWv.goBack()
+                            } else if (!zeroLeakGuard.shouldBlockWebViewLoads()) {
+                                returnWv.loadUrl(originUrl)
+                            }
+                        }
+                        withTimeoutOrNull(8_000L) {
+                            pageLoadedCountFlow.first { it > beforeReturn }
+                        }
+                        delay(400L)
+                    }
+                }
+
+                "Extract Data" -> {
+                    onTabPhase(tabIdx, TabCyclePhase.EXTRACTING, 0, "Extracting DOM & CTAs...")
+                    val summary = latestWebViewRef?.let { evaluateJsAwait(it, AgentScriptBuilder.buildExtractSummaryScript()) }
+                    onTabTelemetry(tabIdx, 0L, false, "Extracted: ${summary?.take(60) ?: "ok"}")
+                    delay(350L)
+                }
+            }
+        }
+
+        if (cfg.mode == AutomationMode.CUSTOM_JS && !ranCustomJs && !hitChallenge && latestSession.isRunning) {
+            val res = latestWebViewRef?.let { evaluateJsAwait(it, AgentScriptBuilder.buildCustomJsScript(cfg.customJs)) }
+            onTabTelemetry(tabIdx, 0L, false, "Custom JS: ${res?.take(48) ?: "ok"}")
+        }
+
+        if (!hitChallenge && latestSession.isRunning) {
+            onTabPhase(tabIdx, TabCyclePhase.COOLDOWN, 0, "Cycle complete — awaiting refresh")
         }
     }
 
@@ -202,7 +406,7 @@ fun TabDetailScreen(
             }
         }
 
-        // Address bar + Kill Switch status
+        // Address bar + Phase / Kill Switch status
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -230,10 +434,19 @@ fun TabDetailScreen(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                StatusBadge(
-                    text = if (zeroLeakGuard.shouldBlockWebViewLoads()) "Gated 403" else "Tunneled",
-                    color = if (zeroLeakGuard.shouldBlockWebViewLoads()) Amber else Emerald,
-                )
+                val phaseBadgeText = when {
+                    zeroLeakGuard.shouldBlockWebViewLoads() -> "Gated 403"
+                    selectedTab.dwellRemainingSec > 0 -> "${selectedTab.cyclePhase.label} ${selectedTab.dwellRemainingSec}s"
+                    else -> selectedTab.cyclePhase.label
+                }
+                val phaseBadgeColor = when {
+                    zeroLeakGuard.shouldBlockWebViewLoads() -> Amber
+                    selectedTab.cyclePhase == TabCyclePhase.DWELLING -> ElectricBlue
+                    selectedTab.cyclePhase == TabCyclePhase.COOLDOWN -> Emerald
+                    selectedTab.cyclePhase == TabCyclePhase.CHALLENGE -> Amber
+                    else -> CyanAccent
+                }
+                StatusBadge(text = phaseBadgeText, color = phaseBadgeColor)
             }
         }
 
@@ -271,7 +484,9 @@ fun TabDetailScreen(
             key(selectedTab.tabIndex, selectedTab.profile.signature) {
                 DisposableEffect(selectedTab.tabIndex, selectedTab.profile.signature) {
                     currentUrl = selectedTab.url
-                    pageLoadedSignal = 0
+                    pageLoadedCount = 0
+                    pageLoadedCountFlow.value = 0
+                    renderRecoveryGen = 0
                     onDispose {
                         runCatching {
                             webViewRef?.stopLoading()
@@ -280,45 +495,78 @@ fun TabDetailScreen(
                         }
                     }
                 }
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                            )
-                            val stealthCfg = StealthConfig(
-                                profile = selectedTab.profile,
-                                timezoneId = vpnState.exitTimezone.ifEmpty { selectedTab.timezone },
-                                locale = selectedTab.locale,
-                                canvasAudioNoiseEnabled = session.activeConfig.canvasAudioNoiseEnabled,
-                                blockWidevineDrm = session.activeConfig.blockWidevineDrm,
-                                keepPageVisible = session.activeConfig.keepPageVisible,
-                            )
-                            WebViewHardeningManager.configureHardenedWebView(
-                                webView = this,
-                                stealthConfig = stealthCfg,
-                                zeroLeakGuard = zeroLeakGuard,
-                                mixedContentBlock = session.activeConfig.mixedContentBlock,
-                                onPageFinishedDeferred = {
-                                    pageLoadedSignal++
-                                    CompletableDeferred<Boolean>()
-                                },
-                                onBlockedDownloadWarning = { onToast(it) },
-                                onExternalIntentBlocked = { onToast(it) },
-                                onUrlUpdated = { currentUrl = it },
-                            )
-                            if (!zeroLeakGuard.shouldBlockWebViewLoads()) {
-                                loadUrl(selectedTab.url)
+                key(renderRecoveryGen) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                                val stealthCfg = StealthConfig(
+                                    profile = selectedTab.profile,
+                                    timezoneId = vpnState.exitTimezone.ifEmpty { selectedTab.timezone },
+                                    locale = selectedTab.locale,
+                                    canvasAudioNoiseEnabled = session.activeConfig.canvasAudioNoiseEnabled,
+                                    blockWidevineDrm = session.activeConfig.blockWidevineDrm,
+                                    keepPageVisible = session.activeConfig.keepPageVisible,
+                                )
+                                WebViewHardeningManager.configureHardenedWebView(
+                                    webView = this,
+                                    stealthConfig = stealthCfg,
+                                    zeroLeakGuard = zeroLeakGuard,
+                                    mixedContentBlock = session.activeConfig.mixedContentBlock,
+                                    onPageFinishedDeferred = {
+                                        val elapsed = (System.currentTimeMillis() - loadStartedMs).coerceAtLeast(1L)
+                                        onTabTelemetry(selectedTab.tabIndex, elapsed, false, "Loaded in ${elapsed}ms")
+                                        pageLoadedCount++
+                                        pageLoadedCountFlow.value = pageLoadedCount
+                                        CompletableDeferred<Boolean>()
+                                    },
+                                    onBlockedDownloadWarning = { onToast(it) },
+                                    onExternalIntentBlocked = { onToast(it) },
+                                    onUrlUpdated = { currentUrl = it },
+                                    onCtaBridgeEvent = { payloadJson ->
+                                        post {
+                                            lastBridgeClickAtMs = System.currentTimeMillis()
+                                            onScanResult(selectedTab.tabIndex, payloadJson)
+                                        }
+                                    },
+                                    onRenderProcessGone = { didCrash ->
+                                        post {
+                                            runCatching {
+                                                (parent as? ViewGroup)?.removeView(this)
+                                                stopLoading()
+                                                destroy()
+                                            }
+                                            if (webViewRef === this) {
+                                                webViewRef = null
+                                            }
+                                            renderRecoveryGen += 1
+                                            onToast(
+                                                if (didCrash) {
+                                                    "Tab ${selectedTab.tabIndex} renderer crashed — recovering safely"
+                                                } else {
+                                                    "Tab ${selectedTab.tabIndex} renderer reclaimed — recovering safely"
+                                                },
+                                            )
+                                        }
+                                    },
+                                )
+                                val resumeUrl = currentUrl.ifEmpty { selectedTab.url }
+                                if (!zeroLeakGuard.shouldBlockWebViewLoads()) {
+                                    loadStartedMs = System.currentTimeMillis()
+                                    loadUrl(resumeUrl)
+                                }
+                                webViewRef = this
                             }
-                            webViewRef = this
-                        }
-                    },
-                    update = { wv ->
-                        wv.settings.blockNetworkLoads = zeroLeakGuard.shouldBlockWebViewLoads()
-                    },
-                )
+                        },
+                        update = { wv ->
+                            wv.settings.blockNetworkLoads = zeroLeakGuard.shouldBlockWebViewLoads()
+                        },
+                    )
+                }
             }
 
             // Honest fail-closed overlay when Kill Switch is blocking direct loads
@@ -355,10 +603,20 @@ fun TabDetailScreen(
         // Bottom Tab Telemetry Card
         if (!fullscreen) {
             AutoPilotCard(modifier = Modifier.padding(12.dp)) {
-                Text("Tab Telemetry • Tab ${selectedTab.tabIndex}", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Tab Telemetry • Tab ${selectedTab.tabIndex}", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                    StatusBadge(
+                        text = if (selectedTab.dwellRemainingSec > 0) "${selectedTab.cyclePhase.label} (${selectedTab.dwellRemainingSec}s)" else selectedTab.cyclePhase.label,
+                        color = CyanAccent,
+                    )
+                }
                 Spacer(Modifier.height(6.dp))
                 Text("Device: ${selectedTab.profile.displayName}", style = MaterialTheme.typography.labelSmall, color = CyanAccent)
-                Text("IP: ${vpnState.exitIp.ifEmpty { "Gated" }} (${vpnState.exitCountryCode.ifEmpty { "--" }}) • TZ: ${vpnState.exitTimezone.ifEmpty { selectedTab.timezone }}", style = MaterialTheme.typography.labelSmall)
+                Text("IP: ${vpnState.exitIp.ifEmpty { "Gated" }} (${vpnState.exitCountryCode.ifEmpty { "--" }}) • Load: ${selectedTab.loadTimeMs}ms • Scrolls: ${selectedTab.scrolls}", style = MaterialTheme.typography.labelSmall)
                 Text("CTA Clicks: ${selectedTab.ctaClicks} • Last: ${selectedTab.lastClickedLabel.ifEmpty { "None yet" }}", style = MaterialTheme.typography.labelSmall, color = Emerald)
                 Text("Note: ${selectedTab.lastAgentNote}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }

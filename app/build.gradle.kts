@@ -8,14 +8,38 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+val androidSdkRootPath: String = System.getenv("ANDROID_HOME")
+    ?: System.getenv("ANDROID_SDK_ROOT")
+    ?: "/opt/android/sdk"
+
+fun hasAndroidPlatform(apiLevel: Int): Boolean {
+  val platformsDir = file("$androidSdkRootPath/platforms")
+  return platformsDir.exists() && (
+    file("$androidSdkRootPath/platforms/android-$apiLevel").exists() ||
+      file("$androidSdkRootPath/platforms/android-$apiLevel.0").exists()
+    )
+}
+
+val useSdk36Flag: Boolean = (System.getenv("USE_SDK_36")
+    ?: providers.gradleProperty("USE_SDK_36").orNull)
+    ?.equals("true", ignoreCase = true) == true
+
+val resolvedCompileSdk: Int = when {
+  hasAndroidPlatform(37) -> 37
+  useSdk36Flag && hasAndroidPlatform(36) -> 36
+  hasAndroidPlatform(36) && !hasAndroidPlatform(35) -> 36
+  hasAndroidPlatform(35) -> 35
+  else -> 35
+}
+
 android {
   namespace = "com.example"
-  compileSdk { version = release(37) { minorApiLevel = 0 } }
+  compileSdk { version = release(resolvedCompileSdk) { minorApiLevel = 0 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.autopilot.vzqkmx"
+    applicationId = "com.autopilot.app"
     minSdk = 24
-    targetSdk = 37
+    targetSdk = resolvedCompileSdk
     versionCode = 700
     versionName = "7.0.0"
 

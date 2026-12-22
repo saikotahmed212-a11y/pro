@@ -81,6 +81,8 @@ fun AutoPilotCard(
 @Composable
 fun AutoPilotTopBar(
     tunnelState: TunnelState,
+    privilegeStatus: com.example.shizuku.PrivilegeStatus,
+    onPrivilegeClick: () -> Unit,
     onVpnClick: () -> Unit,
     onAvatarClick: () -> Unit,
 ) {
@@ -108,25 +110,39 @@ fun AutoPilotTopBar(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = "BROWSER AUTOMATION",
+                text = when (tunnelState) {
+                    TunnelState.CONNECTED_VERIFIED -> "VPN TUNNEL LIVE"
+                    TunnelState.CONNECTING, TunnelState.RECONNECTING -> "VPN SYNCING"
+                    TunnelState.BLOCKED_LEAK_GUARD -> "VPN LOCKED"
+                    TunnelState.DISCONNECTED -> "BROWSER AUTOMATION"
+                },
                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, letterSpacing = 1.sp),
-                color = CyanAccent,
+                color = when (tunnelState) {
+                    TunnelState.CONNECTED_VERIFIED -> Emerald
+                    TunnelState.CONNECTING, TunnelState.RECONNECTING -> Amber
+                    TunnelState.BLOCKED_LEAK_GUARD -> Crimson
+                    TunnelState.DISCONNECTED -> CyanAccent
+                },
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clickable { onVpnClick() },
             )
         }
-        val (pillLabel, pillColor) = when (tunnelState) {
-            TunnelState.CONNECTED_VERIFIED -> "VPN LIVE" to Emerald
-            TunnelState.CONNECTING, TunnelState.RECONNECTING -> "SYNCING" to Amber
-            TunnelState.BLOCKED_LEAK_GUARD -> "LOCKED" to Crimson
-            TunnelState.DISCONNECTED -> "SYSTEM READY" to Emerald
+        val (privLabel, privColor) = when (privilegeStatus) {
+            com.example.shizuku.PrivilegeStatus.ROOT_READY -> privilegeStatus.badgeLabel to Emerald
+            com.example.shizuku.PrivilegeStatus.SHIZUKU_READY -> privilegeStatus.badgeLabel to Emerald
+            com.example.shizuku.PrivilegeStatus.WEBVIEW_ONLY -> privilegeStatus.badgeLabel to Amber
+            com.example.shizuku.PrivilegeStatus.SHIZUKU_NOT_RUNNING -> privilegeStatus.badgeLabel to Amber
+            com.example.shizuku.PrivilegeStatus.SHIZUKU_PERMISSION_DENIED -> privilegeStatus.badgeLabel to Crimson
+            com.example.shizuku.PrivilegeStatus.SHIZUKU_ERROR -> privilegeStatus.badgeLabel to Crimson
         }
         Surface(
             modifier = Modifier
-                .testTag("top_vpn_pill")
+                .testTag("top_privilege_pill")
                 .clip(RoundedCornerShape(50))
-                .clickable { onVpnClick() },
-            color = pillColor.copy(alpha = 0.16f),
-            border = BorderStroke(1.dp, pillColor.copy(alpha = 0.5f)),
+                .clickable { onPrivilegeClick() },
+            color = privColor.copy(alpha = 0.16f),
+            border = BorderStroke(1.dp, privColor.copy(alpha = 0.55f)),
             shape = RoundedCornerShape(50),
         ) {
             Row(
@@ -137,18 +153,18 @@ fun AutoPilotTopBar(
                     modifier = Modifier
                         .size(7.dp)
                         .clip(CircleShape)
-                        .background(pillColor),
+                        .background(privColor),
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = pillLabel,
+                    text = privLabel,
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
-                    color = pillColor,
+                    color = privColor,
                     maxLines = 1,
                 )
             }
         }
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(8.dp))
         Box(
             modifier = Modifier
                 .testTag("top_avatar_button")
@@ -172,6 +188,89 @@ fun AutoPilotTopBar(
             }
         }
     }
+}
+
+@Composable
+fun PrivilegeDiagnosticDialog(
+    privilegeStatus: com.example.shizuku.PrivilegeStatus,
+    shizukuState: com.example.shizuku.ShizukuLiveState,
+    rootResult: com.example.privilege.PrivilegeCheckResult?,
+    shizukuResult: com.example.privilege.PrivilegeCheckResult?,
+    starterGuide: String,
+    onDismiss: () -> Unit,
+    onProbeRoot: () -> Unit,
+    onProbeShizuku: () -> Unit,
+    onRequestShizukuPermission: () -> Unit,
+) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Privilege & Engine Diagnostics") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusBadge(
+                    text = privilegeStatus.badgeLabel,
+                    color = when (privilegeStatus) {
+                        com.example.shizuku.PrivilegeStatus.ROOT_READY,
+                        com.example.shizuku.PrivilegeStatus.SHIZUKU_READY -> Emerald
+                        com.example.shizuku.PrivilegeStatus.WEBVIEW_ONLY,
+                        com.example.shizuku.PrivilegeStatus.SHIZUKU_NOT_RUNNING -> Amber
+                        else -> Crimson
+                    },
+                )
+                Text(privilegeStatus.summary, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Hierarchy: 1) Root (UID 0) -> 2) Shizuku (UID 2000) -> 3) Non-Root WebView Fallback",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CyanAccent,
+                )
+                Text(
+                    "Root: ${if (rootResult?.available == true) "Verified (${rootResult.uid})" else rootResult?.errorMessage?.ifEmpty { "Not verified / unavailable" } ?: "Not probed yet"}",
+                    style = MaterialTheme.typography.labelSmall,
+                )
+                Text(
+                    "Shizuku: Installed=${shizukuState.installed} • Binder=${shizukuState.binderAlive} • Perm=${shizukuState.permissionGranted} • IPC=${shizukuResult?.available == true}",
+                    style = MaterialTheme.typography.labelSmall,
+                )
+                val diagErr = shizukuState.lastError.ifEmpty {
+                    shizukuResult?.errorMessage.orEmpty()
+                }.ifEmpty {
+                    rootResult?.errorMessage.orEmpty()
+                }
+                if (diagErr.isNotBlank()) {
+                    Text(
+                        "Diagnostic: $diagErr",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Amber,
+                    )
+                }
+                Text(
+                    starterGuide,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            androidx.compose.material3.Button(
+                onClick = {
+                    if (shizukuState.binderAlive && !shizukuState.permissionGranted) {
+                        onRequestShizukuPermission()
+                    } else {
+                        onProbeRoot()
+                        onProbeShizuku()
+                    }
+                },
+                colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+            ) {
+                Text(
+                    if (shizukuState.binderAlive && !shizukuState.permissionGranted) "Grant Shizuku" else "Re-check Engines",
+                )
+            }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
 }
 
 @Composable

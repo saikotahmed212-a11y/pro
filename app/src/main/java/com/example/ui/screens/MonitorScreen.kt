@@ -208,10 +208,15 @@ fun MonitorScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Spacer(Modifier.height(4.dp))
+                                val phaseLabel = if (tab.dwellRemainingSec > 0) {
+                                    "${tab.cyclePhase.label} ${tab.dwellRemainingSec}s"
+                                } else tab.cyclePhase.label
                                 Text(
-                                    "Clicks: ${tab.ctaClicks} • R${tab.refreshes} • ${tab.uptimeSec}s",
+                                    "$phaseLabel • Clicks: ${tab.ctaClicks} • R${tab.refreshes} • ${tab.uptimeSec}s",
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }

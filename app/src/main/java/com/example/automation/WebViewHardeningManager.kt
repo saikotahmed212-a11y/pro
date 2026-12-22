@@ -8,6 +8,7 @@ import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
 import android.webkit.HttpAuthHandler
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -71,6 +72,13 @@ object WebViewHardeningManager {
         }
     }
 
+    class AutoPilotWebBridge(private val onCtaClickedJson: (String) -> Unit) {
+        @android.webkit.JavascriptInterface
+        fun onCtaClicked(payloadJson: String) {
+            onCtaClickedJson(payloadJson.take(2048))
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     fun configureHardenedWebView(
         webView: WebView,
@@ -81,11 +89,19 @@ object WebViewHardeningManager {
         onBlockedDownloadWarning: (String) -> Unit = {},
         onExternalIntentBlocked: (String) -> Unit = {},
         onUrlUpdated: (String) -> Unit = {},
+        onCtaBridgeEvent: ((String) -> Unit)? = null,
+        onRenderProcessGone: (didCrash: Boolean) -> Unit = {},
     ) {
         installServiceWorkerKillSwitch(zeroLeakGuard)
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             webView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        }
+        if (onCtaBridgeEvent != null) {
+            runCatching {
+                webView.removeJavascriptInterface("AutoPilotBridge")
+                webView.addJavascriptInterface(AutoPilotWebBridge(onCtaBridgeEvent), "AutoPilotBridge")
+            }
         }
 
         val settings = webView.settings
@@ -206,6 +222,19 @@ object WebViewHardeningManager {
                 if (deferred != null && !deferred.isCompleted) {
                     deferred.complete(true)
                 }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                val didCrash = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    detail?.didCrash() == true
+                } else {
+                    false
+                }
+                onRenderProcessGone(didCrash)
+                return true
             }
         }
     }
